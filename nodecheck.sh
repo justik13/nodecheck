@@ -288,13 +288,16 @@ format_value() {
     *"Rate limited"*|*"Server error"*|*"Moderate"*|*"Warning"*|*"Inactive"*|*"Skipped"*|*"Пропущено"*|*"Busy"*|*"Challenge"*|*"Antibot"*)
       color "$COLOR_WARN" "$val"
       ;;
+    "Partial (Captcha 1/"*|"Partial (Captcha 2/"*)
+      color "$COLOR_WARN" "$val"
+      ;;
     "Yes"*|"YES"*|"OK"*|"Clean"*|"Active"*|"Open"*|"True"|"true"|*"Protected"*|*"Closed"*|*"Включен"*|*"Доступен"*|*"No Captcha"*|*"No captcha"*|*"Available"*)
       color "$COLOR_SUCCESS" "$val"
       ;;
     *"[Без рекламы"*|*"Без рекламы"*)
       color "$COLOR_SUCCESS" "$val"
       ;;
-    *"Unavailable"*|*"недоступен"*|*"не удался"*|"No"*|"BLOCKED"*|*"Blocked"*|*"Block"*|*"Block ("*|*"DPI Drop"*|*"DPI Reset"*|*"Spoofed"*|*"RKN Blockpage"*|*"MITM / Cert Error"*|*"Conn Refused"*|*"DNS Error"*|*"Закрыт"*|*"Denied"*|*"High Risk"*|*"Leaks"*|*"Timeout"*|*"Captcha"*)
+    *"Unavailable"*|*"недоступен"*|*"не удался"*|"No"*|"BLOCKED"*|*"Blocked"*|*"Block"*|*"Block ("*|*"DPI Drop"*|*"DPI Reset"*|*"Spoofed"*|*"RKN Blockpage"*|*"MITM / Cert Error"*|*"Conn Refused"*|*"DNS Error"*|*"Закрыт"*|*"Denied"*|*"High Risk"*|*"Leaks"*|*"Timeout"*|*"Captcha"*|*"Partial ("*)
       color "$COLOR_DANGER" "$val"
       ;;
     *"ms")
@@ -792,7 +795,6 @@ get_vpn_node_info() {
   local ipapi_file="$q_dir/ipapi.json"
   local ipq_file="$q_dir/ipq.json"
   local checkplace_file="$q_dir/checkplace.json"
-  local captcha_file="$q_dir/captcha.html"
   local rkn_ip_file="$q_dir/rkn_ip.lst"
   local rkn_sum_file="$q_dir/rkn_sum.lst"
 
@@ -802,7 +804,7 @@ get_vpn_node_info() {
     curl_wrapper GET "http://ip-api.com/json/${primary_ip}?fields=status,country,countryCode,city,as,org,mobile,proxy,hosting" "${ip_ver_arg[@]}" --timeout 4 > "$ipapi_file" 2>/dev/null &
     curl_wrapper GET "https://api.ipquery.io/${primary_ip}" "${ip_ver_arg[@]}" --timeout 4 > "$ipq_file" 2>/dev/null &
     curl_wrapper GET "https://ipinfo.check.place/${primary_ip}?lang=en" "${ip_ver_arg[@]}" -A "curl/8.5.0" --timeout 4 > "$checkplace_file" 2>/dev/null &
-    curl_wrapper GET "https://www.google.com/search?q=test" --timeout 3 -w "\nHTTP_STATUS:%{http_code}\nEFFECTIVE_URL:%{url_effective}" > "$captcha_file" 2>/dev/null &
+    spawn_google_captcha_probes "$q_dir"
     if [[ -n "$EXTERNAL_IPV4" ]]; then
       ( curl_wrapper GET "https://antifilter.download/list/ip.lst" -f --timeout 10 > "${rkn_ip_file}.part" 2>/dev/null && mv -f "${rkn_ip_file}.part" "$rkn_ip_file" || rm -f "${rkn_ip_file}.part" ) &
       ( curl_wrapper GET "https://antifilter.network/download/ipsum.lst" -f --timeout 10 > "${rkn_sum_file}.part" 2>/dev/null && mv -f "${rkn_sum_file}.part" "$rkn_sum_file" || rm -f "${rkn_sum_file}.part" ) &
@@ -942,21 +944,9 @@ get_vpn_node_info() {
     NODE_RISK_COLOR="$COLOR_NULL"
   fi
 
-  # Google Captcha Test result
-  local g_search="" g_code="" g_url=""
-  [[ -s "$captcha_file" ]] && g_search=$(<"$captcha_file")
-  g_code=$(extract_http_status "$g_search")
-  g_url=$(extract_effective_url "$g_search")
-  if [[ -z "$g_search" || "$g_code" == "000" ]]; then
-    NODE_CAPTCHA_STATUS="N/A (Timeout)"
-    NODE_CAPTCHA_COLOR="$COLOR_NULL"
-  elif [[ "$g_code" == "429" || "$g_url" == *"/sorry/"* || "$g_search" == *"/sorry/"* || "$g_search" == *"recaptcha"* || "$g_search" == *"unusual traffic"* || "$g_search" == *"our systems have detected"* ]]; then
-    NODE_CAPTCHA_STATUS="Triggered (Captcha)"
-    NODE_CAPTCHA_COLOR="$COLOR_DANGER"
-  else
-    NODE_CAPTCHA_STATUS="Clean (No Captcha)"
-    NODE_CAPTCHA_COLOR="$COLOR_SUCCESS"
-  fi
+  # Google Captcha Test result (5 probes: normal + operator queries)
+  eval_google_captcha_probes "$q_dir"
+  printf '%s\n' "$NODE_CAPTCHA_STATUS" > "$q_dir/captcha_status.txt"
 
   # TCP BBR status, qdisc & module detection
   local qdisc=""
@@ -2253,23 +2243,65 @@ lookup_reddit_guest() {
   fi
 }
 
+spawn_google_captcha_probes() {
+  local dir="$1"
+  local queries=("test" "site:github.com" "%22hello+world%22" "site:wikipedia.org+linux" "weather+london")
+  local i
+  for i in "${!queries[@]}"; do
+    curl_wrapper GET "https://www.google.com/search?q=${queries[$i]}" --timeout 4 \
+      -w "\nHTTP_STATUS:%{http_code}\nEFFECTIVE_URL:%{url_effective}" \
+      > "$dir/captcha_$((i + 1)).html" 2>/dev/null &
+  done
+}
+
+eval_google_captcha_probes() {
+  local dir="$1"
+  local total=0 blocked=0 i f raw code url
+
+  for i in 1 2 3 4 5; do
+    f="$dir/captcha_${i}.html"
+    [[ -s "$f" ]] || continue
+    raw=$(<"$f")
+    code=$(extract_http_status "$raw")
+    url=$(extract_effective_url "$raw")
+    [[ "$code" == "000" ]] && continue
+    ((total++))
+    if [[ "$code" == "429" || "$code" == "403" || "$url" == *"/sorry/"* || "$raw" == *"/sorry/"* || "$raw" == *"recaptcha"* || "$raw" == *"unusual traffic"* || "$raw" == *"our systems have detected"* ]]; then
+      ((blocked++))
+    fi
+  done
+
+  if (( total == 0 )); then
+    NODE_CAPTCHA_STATUS="N/A (Timeout)"
+    NODE_CAPTCHA_COLOR="$COLOR_NULL"
+  elif (( blocked == 0 )); then
+    NODE_CAPTCHA_STATUS="Clean (0/${total})"
+    NODE_CAPTCHA_COLOR="$COLOR_SUCCESS"
+  elif (( blocked == total )); then
+    NODE_CAPTCHA_STATUS="Triggered (Captcha ${blocked}/${total})"
+    NODE_CAPTCHA_COLOR="$COLOR_DANGER"
+  else
+    NODE_CAPTCHA_STATUS="Partial (Captcha ${blocked}/${total})"
+    if (( blocked * 2 >= total )); then
+      NODE_CAPTCHA_COLOR="$COLOR_DANGER"
+    else
+      NODE_CAPTCHA_COLOR="$COLOR_WARN"
+    fi
+  fi
+}
+
 lookup_google_search_captcha() {
-  local raw="" g_code="" g_url=""
-  local cached="$TMP_WORK_DIR/quality_bench/captcha.html"
+  local cached="$TMP_WORK_DIR/quality_bench/captcha_status.txt"
   if [[ -s "$cached" ]]; then
-    raw=$(<"$cached")
-  else
-    raw=$(curl_wrapper GET "https://www.google.com/search?q=test" --timeout 3 -w "\nHTTP_STATUS:%{http_code}\nEFFECTIVE_URL:%{url_effective}" 2>/dev/null)
+    cat "$cached"
+    return
   fi
-  g_code=$(extract_http_status "$raw")
-  g_url=$(extract_effective_url "$raw")
-  if [[ -z "$raw" || "$g_code" == "000" ]]; then
-    echo "N/A (Timeout)"
-  elif [[ "$g_code" == "429" || "$g_url" == *"/sorry/"* || "$raw" == *"/sorry/"* || "$raw" == *"recaptcha"* || "$raw" == *"unusual traffic"* || "$raw" == *"our systems have detected"* ]]; then
-    echo "Triggered (Captcha)"
-  else
-    echo "Clean (No)"
-  fi
+  local probe_dir="$TMP_WORK_DIR/captcha_probes_standalone"
+  mkdir -p "$probe_dir"
+  spawn_google_captcha_probes "$probe_dir"
+  wait
+  eval_google_captcha_probes "$probe_dir"
+  echo "$NODE_CAPTCHA_STATUS"
 }
 
 lookup_tiktok() {
@@ -2657,7 +2689,7 @@ run_western_services_check() {
 
   ARR_RU_UNBLOCK=(
     "Google"$'\t'"$(read_val "$s_dir/google" "N/A")"
-    "Google Search Captcha"$'\t'"$(read_val "$s_dir/google_captcha" "Clean (No)")"
+    "Google Search Captcha"$'\t'"$(read_val "$s_dir/google_captcha" "N/A")"
     "YouTube"$'\t'"$yt_res"
     "YouTube CDN"$'\t'"$(read_val "$s_dir/youtube_cdn" "No")"
     "YouTube Premium"$'\t'"$(read_val "$s_dir/youtube_premium" "No")"
