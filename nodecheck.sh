@@ -285,7 +285,7 @@ format_value() {
     "NO"|"NO ("*)
       color "$COLOR_INFO" "$val"
       ;;
-    *"Rate limited"*|*"Server error"*|*"Moderate"*|*"Warning"*|*"Inactive"*|*"Skipped"*|*"Пропущено"*|*"Busy"*|*"Challenge"*|*"Antibot"*|*"Unverified"*|*"JS Gate"*)
+    *"Rate limited"*|*"Server error"*|*"Moderate"*|*"Warning"*|*"Inactive"*|*"Skipped"*|*"Пропущено"*|*"Busy"*|*"Challenge"*|*"Antibot"*)
       color "$COLOR_WARN" "$val"
       ;;
     "Partial (Captcha 1/"*|"Partial (Captcha 2/"*)
@@ -2249,6 +2249,7 @@ spawn_google_captcha_probes() {
   local i
   for i in "${!queries[@]}"; do
     curl_wrapper GET "https://www.google.com/search?q=${queries[$i]}" --timeout 4 \
+      -H "Cookie: SOCS=CAI" -H "Accept-Language: en-US,en;q=0.9" \
       -w "\nHTTP_STATUS:%{http_code}\nEFFECTIVE_URL:%{url_effective}" \
       > "$dir/captcha_$((i + 1)).html" 2>/dev/null &
   done
@@ -2256,7 +2257,7 @@ spawn_google_captcha_probes() {
 
 eval_google_captcha_probes() {
   local dir="$1"
-  local total=0 blocked=0 js_gated=0 i f raw raw_lc code url url_lc
+  local total=0 blocked=0 i f raw raw_lc code url url_lc
 
   for i in 1 2 3 4 5; do
     f="$dir/captcha_${i}.html"
@@ -2270,33 +2271,25 @@ eval_google_captcha_probes() {
     url_lc="${url,,}"
     if [[ "$code" == "429" || "$code" == "403" || "$url_lc" == *"/sorry/"* || "$raw_lc" == *"/sorry/"* || "$raw_lc" == *"recaptcha"* || "$raw_lc" == *"unusual traffic"* || "$raw_lc" == *"our systems have detected"* || "$raw_lc" == *"we're sorry"* || "$raw_lc" == *"automated queries"* ]]; then
       ((blocked++))
-    elif [[ "$url_lc" == *"/httpservice/retry/enablejs"* || "$raw_lc" == *"/httpservice/retry/enablejs"* || "$raw_lc" == *"sg_ss"* || "$raw_lc" == *"enablejs"* ]]; then
-      ((js_gated++))
     fi
   done
 
   if (( total == 0 )); then
     NODE_CAPTCHA_STATUS="N/A (Timeout)"
     NODE_CAPTCHA_COLOR="$COLOR_NULL"
+  elif (( blocked == 0 )); then
+    NODE_CAPTCHA_STATUS="Clean (0/${total})"
+    NODE_CAPTCHA_COLOR="$COLOR_SUCCESS"
   elif (( blocked == total )); then
     NODE_CAPTCHA_STATUS="Triggered (Captcha ${blocked}/${total})"
     NODE_CAPTCHA_COLOR="$COLOR_DANGER"
-  elif (( blocked > 0 )); then
+  else
     NODE_CAPTCHA_STATUS="Partial (Captcha ${blocked}/${total})"
     if (( blocked * 2 >= total )); then
       NODE_CAPTCHA_COLOR="$COLOR_DANGER"
     else
       NODE_CAPTCHA_COLOR="$COLOR_WARN"
     fi
-  elif (( js_gated == total )); then
-    NODE_CAPTCHA_STATUS="Unverified (JS Gate)"
-    NODE_CAPTCHA_COLOR="$COLOR_WARN"
-  elif (( js_gated > 0 )); then
-    NODE_CAPTCHA_STATUS="Unverified (JS Gate ${js_gated}/${total})"
-    NODE_CAPTCHA_COLOR="$COLOR_WARN"
-  else
-    NODE_CAPTCHA_STATUS="Clean (0/${total})"
-    NODE_CAPTCHA_COLOR="$COLOR_SUCCESS"
   fi
 }
 
